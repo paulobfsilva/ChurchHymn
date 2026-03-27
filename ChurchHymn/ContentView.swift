@@ -8,6 +8,8 @@ struct ContentView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.openWindow) private var openWindow
     @Query(sort: \Hymn.title, order: .forward) private var hymns: [Hymn]
+    @Query(sort: \WorshipService.date, order: .reverse) private var services: [WorshipService]
+    @Query(sort: \ServiceHymn.order, order: .forward) private var serviceHymns: [ServiceHymn]
     
     // Core state
     @State private var selected: Hymn? = nil
@@ -16,6 +18,10 @@ struct ContentView: View {
     @State private var editHymn: Hymn? = nil
     @State private var presentedHymnIndex: Int? = nil
     @State private var isPresenting = false
+    @State private var isLivePresenting = true
+    @State private var presentedHymnId: UUID? = nil
+    @State private var presenterWindow: NSWindow? = nil
+    @State private var presenterWindowDelegate: PresenterWindowDelegate? = nil
     
     // Import/Export state
     @State private var exportType: ExportType?
@@ -47,33 +53,97 @@ struct ContentView: View {
     @State private var selectedHymnsForDelete: Set<UUID> = []
     @State private var isMultiSelectMode = false
     @State private var showingBatchDeleteConfirmation = false
+
+    // Today's Service state
+    @State private var hymnFilter: HymnFilter = .all
     
     // Operations
     @StateObject private var operations: HymnOperations
+    @StateObject private var serviceOperations: ServiceOperations
+    @StateObject private var presenterSession: PresenterSession
     
     init() {
         // Initialize operations with a temporary context - will be updated in onAppear
-        self._operations = StateObject(wrappedValue: HymnOperations(context: ModelContext(try! ModelContainer(for: Hymn.self))))
+        let tempConfig = ModelConfiguration(isStoredInMemoryOnly: true)
+        let tempContainer = try? ModelContainer(
+            for: Hymn.self,
+            WorshipService.self,
+            ServiceHymn.self,
+            configurations: tempConfig
+        )
+        let tempContext = tempContainer.map(ModelContext.init)
+            ?? ModelContext(try! ModelContainer(for: Hymn.self, configurations: tempConfig))
+        self._operations = StateObject(wrappedValue: HymnOperations(context: tempContext))
+        self._serviceOperations = StateObject(wrappedValue: ServiceOperations(context: tempContext))
+        self._presenterSession = StateObject(wrappedValue: PresenterSession())
+    }
+
+    private var todaysService: WorshipService? {
+        services.first(where: { $0.isActive })
+    }
+
+    private var todaysServiceHymns: [ServiceHymn] {
+        guard let service = todaysService else { return [] }
+        return serviceHymns
+            .filter { $0.serviceId == service.id }
+            .sorted { $0.order < $1.order }
+    }
+
+    private var todaysServiceHymnIds: Set<UUID> {
+        Set(todaysServiceHymns.map { $0.hymnId })
+    }
+
+    private var todaysServiceCount: Int {
+        todaysServiceHymns.count
     }
 
     var body: some View {
         NavigationSplitView {
-            HymnListView(
-                hymns: hymns,
-                selected: $selected,
-                selectedHymnsForDelete: $selectedHymnsForDelete,
-                isMultiSelectMode: $isMultiSelectMode,
-                editHymn: $editHymn,
-                showingEdit: $showingEdit,
-                hymnToDelete: $hymnToDelete,
-                showingDeleteConfirmation: $showingDeleteConfirmation,
-                showingBatchDeleteConfirmation: $showingBatchDeleteConfirmation,
-                onPresent: present
-            )
+            VStack(spacing: 0) {
+                Picker("Filter", selection: $hymnFilter) {
+                    ForEach(HymnFilter.allCases) { filter in
+                        Text(filter.rawValue).tag(filter)
+                    }
+                }
+                .pickerStyle(SegmentedPickerStyle())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+                .background(Color(NSColor.controlBackgroundColor))
+
+                if hymnFilter == .todaysService {
+                    ServiceView(
+                        hymns: hymns,
+                        todaysService: todaysService,
+                        todaysServiceHymns: todaysServiceHymns,
+                        selected: $selected,
+                        onSwitchToLibrary: { hymnFilter = .all },
+                        serviceOperations: serviceOperations
+                    )
+                } else {
+                    HymnListView(
+                        hymns: hymns,
+                        todaysServiceHymnIds: todaysServiceHymnIds,
+                        selected: $selected,
+                        selectedHymnsForDelete: $selectedHymnsForDelete,
+                        isMultiSelectMode: $isMultiSelectMode,
+                        editHymn: $editHymn,
+                        showingEdit: $showingEdit,
+                        hymnToDelete: $hymnToDelete,
+                        showingDeleteConfirmation: $showingDeleteConfirmation,
+                        showingBatchDeleteConfirmation: $showingBatchDeleteConfirmation,
+                        onAddToTodaysService: addHymnsToTodaysService,
+                        onRemoveFromTodaysService: removeHymnFromTodaysService,
+                        onPresent: present
+                    )
+                }
+            }
             .toolbar {
                 HymnToolbar(
                     hymns: hymns,
+                    todaysServiceCount: todaysServiceCount,
+                    hymnFilter: $hymnFilter,
                     selected: $selected,
+                    isLivePresenting: $isLivePresenting,
                     selectedHymnsForDelete: $selectedHymnsForDelete,
                     isMultiSelectMode: $isMultiSelectMode,
                     showingEdit: $showingEdit,
@@ -86,6 +156,10 @@ struct ContentView: View {
                     showingDeleteConfirmation: $showingDeleteConfirmation,
                     showingBatchDeleteConfirmation: $showingBatchDeleteConfirmation,
                     context: context,
+                    onToggleTodaysServiceFilter: toggleTodaysServiceFilter,
+                    onAddSelectedToTodaysService: addSelectedToTodaysService,
+                    onRemoveSelectedFromTodaysService: removeSelectedFromTodaysService,
+                    onClearTodaysService: clearTodaysService,
                     onPresent: present
                 ).createToolbar(
                     openWindow: openWindow
@@ -141,7 +215,13 @@ struct ContentView: View {
                 DetailView(
                     hymn: hymn,
                     currentPresentationIndex: presentedHymnIndex,
-                    isPresenting: isPresenting
+                    isPresenting: isPresenting,
+                    isInTodaysService: todaysServiceHymnIds.contains(hymn.id),
+                    onAddToTodaysService: { addHymnsToTodaysService([hymn]) },
+                    onRemoveFromTodaysService: { removeHymnFromTodaysService(hymn) },
+                    onPresentPart: { partIndex in
+                        presentFromDetail(hymn, partIndex: partIndex)
+                    }
                 )
             } else {
                 EmptyDetailView()
@@ -179,7 +259,16 @@ struct ContentView: View {
         .onAppear {
             // Update operations context with the actual context
             operations.updateContext(context)
+            serviceOperations.updateContext(context)
             setupMenuActionHandling()
+            syncPresenterSessionFromPresentedId()
+        }
+        .onChange(of: presentedHymnId) { _, _ in
+            syncPresenterSessionFromPresentedId()
+        }
+        .onChange(of: hymns.map(\.id)) { _, _ in
+            // If the currently presented hymn was deleted, fall back to a safe empty state.
+            syncPresenterSessionFromPresentedId()
         }
         .onReceive(NotificationCenter.default.publisher(for: .menuAction)) { notification in
             if let action = notification.object as? MenuAction {
@@ -208,6 +297,61 @@ struct ContentView: View {
             exportMultipleHymns()
         case .exportAll:
             exportAllHymns()
+        case .toggleTodaysServiceFilter:
+            toggleTodaysServiceFilter()
+        case .addSelectedToTodaysService:
+            addSelectedToTodaysService()
+        case .removeSelectedFromTodaysService:
+            removeSelectedFromTodaysService()
+        case .clearTodaysService:
+            clearTodaysService()
+        }
+    }
+
+    // MARK: - Today's Service Actions
+
+    private func toggleTodaysServiceFilter() {
+        hymnFilter = (hymnFilter == .all) ? .todaysService : .all
+    }
+
+    private func addHymnsToTodaysService(_ hymnsToAdd: [Hymn]) {
+        do {
+            try serviceOperations.addHymnsToTodaysService(hymnsToAdd)
+        } catch {
+            showError(.unknown("Failed to add hymns to today's service: \(error.localizedDescription)"))
+        }
+    }
+
+    private func removeHymnFromTodaysService(_ hymn: Hymn) {
+        do {
+            try serviceOperations.removeHymnFromTodaysService(hymnId: hymn.id)
+        } catch {
+            showError(.unknown("Failed to remove hymn from today's service: \(error.localizedDescription)"))
+        }
+    }
+
+    private func addSelectedToTodaysService() {
+        if isMultiSelectMode, !selectedHymnsForDelete.isEmpty {
+            let hymnsToAdd = hymns.filter { selectedHymnsForDelete.contains($0.id) }
+            addHymnsToTodaysService(hymnsToAdd)
+            return
+        }
+
+        if let hymn = selected {
+            addHymnsToTodaysService([hymn])
+        }
+    }
+
+    private func removeSelectedFromTodaysService() {
+        guard let hymn = selected else { return }
+        removeHymnFromTodaysService(hymn)
+    }
+
+    private func clearTodaysService() {
+        do {
+            try serviceOperations.clearTodaysService()
+        } catch {
+            showError(.unknown("Failed to clear today's service: \(error.localizedDescription)"))
         }
     }
     
@@ -247,47 +391,117 @@ struct ContentView: View {
     }
     
     private func present(_ hymn: Hymn) {
-        // 1. Create the SwiftUI view
-        let presenterView = PresenterView(
-            hymn: hymn,
+        // Keep manual present behavior when Live Mode is OFF.
+        if !isLivePresenting {
+            presentedHymnId = hymn.id
+        } else if presentedHymnId == nil {
+            // Live Mode ON: don't change content on selection/search; ensure the window isn't empty.
+            presentedHymnId = hymn.id
+        }
+
+        syncPresenterSessionFromPresentedId()
+        showPresenterWindow()
+    }
+
+    private func syncPresenterSessionFromPresentedId() {
+        guard let id = presentedHymnId else { return }
+        presenterSession.hymn = hymns.first(where: { $0.id == id })
+        if presenterSession.hymn == nil {
+            // Hymn no longer exists (e.g. deleted) → safe empty state.
+            presentedHymnId = nil
+        }
+    }
+
+    private func showPresenterWindow() {
+        isPresenting = true
+        ensurePresenterWindow()
+        presenterWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        // Enter full screen on the target display (only if needed).
+        if let window = presenterWindow, !window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+        }
+    }
+
+    private func closePresenterWindow() {
+        presentedHymnIndex = nil
+        isPresenting = false
+
+        guard let window = presenterWindow else { return }
+
+        // Clear references first to prevent recursion from windowWillClose delegate
+        presenterWindow = nil
+        presenterWindowDelegate = nil
+
+        // For full screen windows, we need to exit full screen before closing
+        if window.styleMask.contains(.fullScreen) {
+            // Exit full screen
+            window.toggleFullScreen(nil)
+            
+            // Use notification to close after full screen exit completes
+            var observer: NSObjectProtocol?
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExitFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { _ in
+                window.close()
+                if let obs = observer {
+                    NotificationCenter.default.removeObserver(obs)
+                }
+            }
+        } else {
+            window.close()
+        }
+    }
+
+    private func ensurePresenterWindow() {
+        guard presenterWindow == nil else { return }
+
+        let rootView = PresenterRootView(
+            session: presenterSession,
             onIndexChange: { index in
                 presentedHymnIndex = index
             },
-            onDismiss: {
-                presentedHymnIndex = nil
-                isPresenting = false
+            onRequestClose: {
+                closePresenterWindow()
             }
         )
-        isPresenting = true
-        
-        // 2. Host it in AppKit
-        let hostingController = NSHostingController(rootView: presenterView)
-        // 3. Build a new window
+
+        let hostingController = NSHostingController(rootView: rootView)
         let window = NSWindow(contentViewController: hostingController)
-        window.title = hymn.title
-        
+        window.title = "Presenter"
+        window.identifier = NSUserInterfaceItemIdentifier("PresenterWindow")
+
         // Get available screens
         let screens = NSScreen.screens
         let targetScreen = screens.count > 1 ? screens[1] : screens[0]
-        
+
         // Configure window
         window.styleMask.remove(.titled)
         window.standardWindowButton(.closeButton)?.isHidden = true
         window.collectionBehavior = [.fullScreenPrimary]
-        
+
         // Position on target screen
         let screenFrame = targetScreen.frame
         window.setFrame(screenFrame, display: true)
-        
-        // Make window key and visible
-        window.makeKeyAndOrderFront(nil)
-        
-        // Enter full screen mode
-        if window.styleMask.contains(.fullScreen) {
-            window.toggleFullScreen(nil)
-        } else {
-            window.toggleFullScreen(nil)
-        }
+
+        let delegate = PresenterWindowDelegate(onClose: {
+            closePresenterWindow()
+        })
+        window.delegate = delegate
+        presenterWindowDelegate = delegate
+
+        presenterWindow = window
+    }
+
+    private func presentFromDetail(_ hymn: Hymn, partIndex: Int) {
+        // This is the only path that changes the presented hymn while Live Mode is ON.
+        presentedHymnId = hymn.id
+        presenterSession.hymn = hymn
+        presenterSession.requestedIndex = partIndex
+        showPresenterWindow()
     }
     
     private func deleteHymn() {
@@ -308,7 +522,7 @@ struct ContentView: View {
         do {
             try context.save()
         } catch {
-            print("Error saving after delete: \(error)")
+            // Save failed - context will retain previous state
         }
         
         hymnToDelete = nil
@@ -335,7 +549,7 @@ struct ContentView: View {
         do {
             try context.save()
         } catch {
-            print("Error saving after batch delete: \(error)")
+            // Save failed - context will retain previous state
         }
         
         selectedHymnsForDelete.removeAll()
@@ -358,7 +572,7 @@ struct ContentView: View {
             do {
                 try context.save()
             } catch {
-                print("Error saving after cleanup: \(error)")
+                // Save failed - context will retain previous state
             }
         }
     }
@@ -405,8 +619,6 @@ struct ContentView: View {
     }
     
     private func handleImportResult(_ result: Result<[URL], Error>, importType: ImportType?) {
-        print("DEBUG: importType parameter = \(String(describing: importType))")
-        
         switch result {
         case .success(let urls):
             guard !urls.isEmpty else {
@@ -623,7 +835,7 @@ struct ContentView: View {
         }
         
         for previewHymn in selectedDuplicateHymns {
-            if let existingHymn = previewHymn.existingHymn {
+            if let existingHymnID = previewHymn.existingHymnID {
                 let newHymn = Hymn(
                     title: previewHymn.title,
                     lyrics: previewHymn.lyrics,
@@ -634,7 +846,7 @@ struct ContentView: View {
                     notes: previewHymn.notes,
                     songNumber: previewHymn.songNumber
                 )
-                duplicatesToProcess.append(DuplicateHymn(existing: existingHymn, new: newHymn))
+                duplicatesToProcess.append(DuplicateHymn(existingID: existingHymnID, new: newHymn, title: previewHymn.title))
             }
         }
         
@@ -671,7 +883,9 @@ struct ContentView: View {
                             operations.importProgress = Double(processedItems) / Double(totalItems)
                             operations.progressMessage = "Merging duplicate: \(duplicate.newHymn.title)..."
                         }
-                        mergeHymnData(existing: duplicate.existingHymn, new: duplicate.newHymn)
+                        if let existingHymn = context.model(for: duplicate.existingHymnID) as? Hymn {
+                            mergeHymnData(existing: existingHymn, new: duplicate.newHymn)
+                        }
                         processedItems += 1
                     }
                 case .replace:
@@ -680,7 +894,9 @@ struct ContentView: View {
                             operations.importProgress = Double(processedItems) / Double(totalItems)
                             operations.progressMessage = "Replacing duplicate: \(duplicate.newHymn.title)..."
                         }
-                        replaceHymnData(existing: duplicate.existingHymn, new: duplicate.newHymn)
+                        if let existingHymn = context.model(for: duplicate.existingHymnID) as? Hymn {
+                            replaceHymnData(existing: existingHymn, new: duplicate.newHymn)
+                        }
                         processedItems += 1
                     }
                 }
@@ -929,5 +1145,17 @@ struct ContentView: View {
         case .batchJSON: return "Hymns.json"
         default: return "Export"
         }
+    }
+}
+
+private final class PresenterWindowDelegate: NSObject, NSWindowDelegate {
+    private let onClose: () -> Void
+
+    init(onClose: @escaping () -> Void) {
+        self.onClose = onClose
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onClose()
     }
 }
