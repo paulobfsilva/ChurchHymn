@@ -3,6 +3,7 @@ import SwiftData
 
 struct HymnListView: View {
     let hymns: [Hymn]
+    let todaysServiceHymnIds: Set<UUID>
     @Binding var selected: Hymn?
     @Binding var selectedHymnsForDelete: Set<UUID>
     @Binding var isMultiSelectMode: Bool
@@ -12,6 +13,8 @@ struct HymnListView: View {
     @Binding var showingDeleteConfirmation: Bool
     @Binding var showingBatchDeleteConfirmation: Bool
     
+    let onAddToTodaysService: ([Hymn]) -> Void
+    let onRemoveFromTodaysService: (Hymn) -> Void
     let onPresent: (Hymn) -> Void
     
     @State private var searchText = ""
@@ -37,10 +40,13 @@ struct HymnListView: View {
                 if hymn.title.lowercased().contains(searchQuery) {
                     return true
                 }
-                // Search in song number if present
-                if let number = hymn.songNumber,
-                   String(number).contains(searchQuery) {
-                    return true
+                // Search in song number if present (e.g. "42" or "#42")
+                if let number = hymn.songNumber {
+                    let numberStr = String(number)
+                    let queryForNumber = searchQuery.hasPrefix("#") ? String(searchQuery.dropFirst()) : searchQuery
+                    if !queryForNumber.isEmpty && (numberStr.contains(queryForNumber) || queryForNumber == numberStr) {
+                        return true
+                    }
                 }
                 // Search in lyrics if present
                 if let lyrics = hymn.lyrics,
@@ -73,23 +79,42 @@ struct HymnListView: View {
             }
         }
     }
+
+    // Helper function to display hymn title with song number when searching
+    private func displayTitle(for hymn: Hymn) -> String {
+        // Only show song number when actively searching
+        if !searchText.isEmpty, let songNumber = hymn.songNumber {
+            return "\(songNumber) - \(hymn.title)"
+        }
+        return hymn.title
+    }
     
     var body: some View {
         VStack(spacing: 0) {
-            // Search bar
-            SearchBar(text: $searchText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color(NSColor.controlBackgroundColor))
-            // Sorting options
-            Picker("Sort by", selection: $sortOption) {
-                ForEach(SortOption.allCases) { option in
-                    Text(option.rawValue).tag(option)
+            // Search + Sort (refined hierarchy)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Search by title, song number, lyrics…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+
+                HStack(spacing: 8) {
+                    Text("Sort:")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Picker("", selection: $sortOption) {
+                        ForEach(SortOption.allCases) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+
+                    Spacer(minLength: 0)
                 }
             }
-            .pickerStyle(SegmentedPickerStyle())
             .padding(.horizontal, 8)
-            .padding(.bottom, 4)
+            .padding(.vertical, 8)
+            .background(Color(NSColor.controlBackgroundColor))
             Divider()
             
             // Hymns list
@@ -106,8 +131,35 @@ struct HymnListView: View {
                                 }
                             }
                     }
-                    Text(hymn.title)
+
+                    Text(displayTitle(for: hymn))
                         .tag(hymn)
+
+                    Spacer(minLength: 8)
+
+                    if !isMultiSelectMode {
+                        if todaysServiceHymnIds.contains(hymn.id) {
+                            Button {
+                                onRemoveFromTodaysService(hymn)
+                            } label: {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                            .help("In Today's Service — click to remove")
+                        } else {
+                            Button {
+                                onAddToTodaysService([hymn])
+                            } label: {
+                                Image(systemName: "plus.circle")
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Add to Today's Service")
+                        }
+                    }
                 }
                 .onTapGesture {
                     if !isMultiSelectMode {
@@ -120,6 +172,19 @@ struct HymnListView: View {
                         selected = hymn
                         showingEdit = true
                     }
+
+                    Divider()
+
+                    if todaysServiceHymnIds.contains(hymn.id) {
+                        Button("Remove from Today's Service") {
+                            onRemoveFromTodaysService(hymn)
+                        }
+                    } else {
+                        Button("Add to Today's Service") {
+                            onAddToTodaysService([hymn])
+                        }
+                    }
+
                     Divider()
                     Button("Delete", role: .destructive) {
                         if isMultiSelectMode {
@@ -135,13 +200,16 @@ struct HymnListView: View {
             }
             
             // Footer with total count
+            Divider()
             HStack {
                 Spacer()
-                Text("\(filteredHymns.count) of \(hymns.count) hymns")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                Group {
+                    Text("\(filteredHymns.count) of \(hymns.count) hymns")
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
                 Spacer()
             }
             .background(Color(NSColor.controlBackgroundColor))
@@ -150,30 +218,4 @@ struct HymnListView: View {
     }
 }
 
-// Custom SearchBar to ensure immediate updates
-struct SearchBar: View {
-    @Binding var text: String
-    
-    var body: some View {
-        HStack {
-            Image(systemName: "magnifyingglass")
-                .foregroundColor(.secondary)
-            TextField("Search hymns...", text: $text)
-                .textFieldStyle(PlainTextFieldStyle())
-                // Add these modifiers to ensure immediate updates
-                .onChange(of: text) { oldValue, newValue in
-                    // Force immediate update
-                    text = newValue
-                }
-            if !text.isEmpty {
-                Button(action: {
-                    text = ""
-                }) {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(PlainButtonStyle())
-            }
-        }
-    }
-} 
+// SearchBar removed in Phase B (use macOS-native rounded TextField above)
